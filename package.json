@@ -1,0 +1,1 @@
+{"name":"meumaracatu","private":true,"version":"0.1.0","type":"module","scripts":{"dev":"vite","build":"vite build"},"dependencies":{"@vitejs/plugin-react":"^6.3.0","react":"^19.3.1","react-dom":"^19.3.1","tone":"^15.1.22","vite":"^8.3.8"}}
