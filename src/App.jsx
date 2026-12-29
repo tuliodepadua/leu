@@ -1,6 +1,6 @@
 ﻿import React, { useEffect, useRef, useState } from 'react';
 import { navigate } from './nav.js';
-import { start, stop, preload, enterLayer, leaveLayer, getBands, setSpeed, setMuted, setPaused } from './audioEngine.js';
+import { autoStart, isStarted, onUnlockStateChange, enterLayer, leaveLayer, getBands, setSpeed, setMuted, setPaused } from './audioEngine.js';
 
 const LINKS = ['Graves', 'Espaço', 'Agudos'];
 const DESCS = ['Graves e filtro ressonante', 'Ambiência espacial', 'Agudos isolados'];
@@ -8,9 +8,7 @@ const COLORS = ['#ff3c8c', '#ff7a45', '#ffc850', '#9dff7a', '#78e6ff', '#b78cff'
 const N = 90;
 
 export default function App() {
-  const [started, setStarted] = useState(false);
-  const [ready, setReady] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [speed, setSpeedState] = useState(1);
   const [muted, setMutedState] = useState(false);
   const [paused, setPausedState] = useState(false);
@@ -27,68 +25,50 @@ export default function App() {
   const linkRefs = useRef([]);
   const partsRef = useRef(null);
 
-  useEffect(() => {
-    let dead = false;
-    stop(); // garante que música não toque antes do load desta tela
-    setReady(false);
+  useEffect(() => onUnlockStateChange(setAudioBlocked), []);
 
-    // Pré-inicializa o canvas (dimensões + frame inicial estático) e as partículas durante o load
+  useEffect(() => {
+    setPausedState(false);
+    autoStart(file);
+  }, [file]);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
-    if (canvas) {
-      canvas.width = innerWidth;
-      canvas.height = innerHeight;
-    }
+    const ctx = canvas.getContext('2d');
     if (!partsRef.current) {
       partsRef.current = Array.from({ length: N }, () => ({
         x: Math.random(), y: Math.random(), vx: (Math.random() - 0.5) * 0.0004,
         vy: (Math.random() - 0.5) * 0.0004, r: 1 + Math.random() * 2,
       }));
     }
-
-    const domReady = new Promise((res) => {
-      const done = () => requestAnimationFrame(() => requestAnimationFrame(res));
-      if (document.readyState === 'complete') done();
-      else addEventListener('load', done, { once: true });
-    });
-    const fontsReady = document.fonts ? document.fonts.ready : Promise.resolve();
-
-    Promise.all([preload(file), domReady, fontsReady]).then(() => {
-      if (!dead) setReady(true);
-    });
-    return () => { dead = true; };
-  }, [file]);
-
-  async function begin() {
-    if (!ready) return;
-    setLoading(true);
-    await start(file);
-    setPausedState(false);
-    setLoading(false);
-    setStarted(true);
-  }
-
-  useEffect(() => {
-    if (!started) return;
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d');
-    const resize = () => { canvas.width = innerWidth; canvas.height = innerHeight; };
-    const small = innerWidth < 760;
+    let small = innerWidth < 760;
+    const resize = () => { canvas.width = innerWidth; canvas.height = innerHeight; small = innerWidth < 760; };
     resize();
     addEventListener('resize', resize);
 
     const sm = COLORS.map(() => 0); // energia suavizada por linha
     let intensity = 0, bassSm = 0, prevBass = 0, t = 0, raf, frameN = 0;
+    let last = performance.now();
     const rings = [];
     const parts = partsRef.current;
 
-    const frame = () => {
+    const frame = (now) => {
+      const dt60 = Math.min(2, Math.max(0.25, ((now - last) / 1000) * 60));
+      last = now;
       const { voices, bass, mid, treble } = getBands();
       const W = canvas.width, H = canvas.height;
-      t += 0.02;
-      voices.forEach((v, i) => { sm[i] = v > sm[i] ? v : sm[i] * 0.9; });
-      const avgE = sm.reduce((a, b) => a + b, 0) / sm.length;
-      intensity += (avgE - intensity) * 0.03; // "agitação" média, lenta
-      bassSm = bass > bassSm ? bass : bassSm * 0.88;
+      t += 0.02 * dt60;
+      const decayVoice = Math.pow(0.9, dt60);
+      const decayBass = Math.pow(0.88, dt60);
+      const decayRing = Math.pow(0.96, dt60);
+      let avgE = 0;
+      for (let i = 0; i < voices.length; i++) {
+        const v = voices[i];
+        sm[i] = v > sm[i] ? v : sm[i] * decayVoice;
+        avgE += sm[i] / sm.length;
+      }
+      intensity += (avgE - intensity) * (1 - Math.pow(1 - 0.03, dt60)); // "agitação" média, lenta
+      bassSm = bass > bassSm ? bass : bassSm * decayBass;
       if (bass - prevBass > 0.12) rings.push({ r: 0, a: 0.7 });
       prevBass = bass;
 
@@ -98,7 +78,7 @@ export default function App() {
       // anéis de impacto (surgem com batidas fortes e só com energia alta)
       for (let k = rings.length - 1; k >= 0; k--) {
         const g = rings[k];
-        g.r += 6 + intensity * 14; g.a *= 0.96;
+        g.r += (6 + intensity * 14) * dt60; g.a *= decayRing;
         if (g.a < 0.02) { rings.splice(k, 1); continue; }
         if (intensity > 0.25) {
           ctx.beginPath(); ctx.arc(W / 2, H / 2, g.r, 0, 6.283);
@@ -107,20 +87,29 @@ export default function App() {
         }
       }
 
-      // partículas: mais delas surgem quanto mais agitada a música
+      // partículas em 1 único path/draw call por frame
       const visible = Math.floor((small ? N / 2 : N) * Math.min(1, intensity * 2.2));
-      ctx.fillStyle = `rgba(120,230,255,${(0.15 + treble * 0.85).toFixed(2)})`; // igual p/ todas: 1 string por frame
-      for (let k = 0; k < visible; k++) {
-        const p = parts[k];
-        p.x = (p.x + p.vx * (1 + mid * 25) + 1) % 1;
-        p.y = (p.y + p.vy * (1 + mid * 25) + 1) % 1;
+      if (visible > 0) {
+        ctx.fillStyle = `rgba(120,230,255,${(0.15 + treble * 0.85).toFixed(2)})`;
         ctx.beginPath();
-        ctx.arc(p.x * W, p.y * H, p.r * (1 + treble * 2.5), 0, 6.283);
+        const speedMul = (1 + mid * 25) * dt60;
+        const rMul = 1 + treble * 2.5;
+        for (let k = 0; k < visible; k++) {
+          const p = parts[k];
+          p.x = (p.x + p.vx * speedMul + 1) % 1;
+          p.y = (p.y + p.vy * speedMul + 1) % 1;
+          const px = p.x * W;
+          const py = p.y * H;
+          const pr = p.r * rMul;
+          ctx.moveTo(px + pr, py);
+          ctx.arc(px, py, pr, 0, 6.283);
+        }
         ctx.fill();
       }
 
-      // uma linha por "instrumento": linhas extras entram conforme a intensidade
+      // uma linha por "instrumento": glow em 2 passadas sem shadowBlur (muito mais leve no Skia/Chrome)
       const top = H < 700 && W < 760 ? 110 : 80, span = H - top - 40;
+      const step = small ? 10 : 6;
       COLORS.forEach((c, i) => {
         const threshold = i < 2 ? 0 : (i - 1) * 0.045; // as 2 primeiras sempre visíveis
         const vis = i < 2 ? 1 : Math.max(0, Math.min(1, (intensity - threshold) / 0.06));
@@ -129,7 +118,7 @@ export default function App() {
         const amp = 6 + sm[i] * 90;
         const freq = 0.006 + i * 0.003;
         ctx.beginPath();
-        for (let x = 0; x <= W; x += small ? 10 : 6) {
+        for (let x = 0; x <= W; x += step) {
           const env = Math.sin((x / W) * Math.PI); // afina nas pontas
           const y = y0 + env * amp * (
             Math.sin(x * freq + t * (1 + i * 0.4)) * 0.6 +
@@ -137,22 +126,27 @@ export default function App() {
           x === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
         }
         ctx.strokeStyle = c;
+        // halo de brilho (substitui shadowBlur)
+        ctx.globalAlpha = vis * (0.14 + sm[i] * 0.2);
+        ctx.lineWidth = 6 + sm[i] * 10;
+        ctx.stroke();
+        // núcleo brilhante da linha
         ctx.globalAlpha = vis * (0.45 + sm[i] * 0.55);
         ctx.lineWidth = 1.5 + sm[i] * 3;
-        ctx.shadowColor = c; ctx.shadowBlur = 3 + sm[i] * 9;
         ctx.stroke();
       });
-      ctx.globalAlpha = 1; ctx.shadowBlur = 0; ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
 
-      linkRefs.current.forEach((el) => {
-        if (el && frameN % 4 === 0) el.style.setProperty('--energy', (mid * 0.6 + treble * 0.8).toFixed(2)); // ~15x/s
-      });
+      if (frameN % 4 === 0) {
+        const energy = Math.min(1, mid * 0.6 + treble * 0.8).toFixed(2);
+        linkRefs.current.forEach((el) => { if (el) el.style.setProperty('--energy', energy); });
+      }
       frameN++;
       raf = requestAnimationFrame(frame);
     };
-    frame();
+    raf = requestAnimationFrame(frame);
     return () => { cancelAnimationFrame(raf); removeEventListener('resize', resize); };
-  }, [started]);
+  }, []);
 
   return (
     <>
@@ -163,7 +157,7 @@ export default function App() {
       </a>
       <div className="scanlines" />
 
-      <header className={`topbar ${started ? 'on' : ''}`}>
+      <header className="topbar on">
         <span className="brand"><span>MARACATU</span></span>
         <nav className="menu">
           {LINKS.map((label, i) => (
@@ -187,11 +181,18 @@ export default function App() {
           )}
         </nav>
         <div className="controls">
+          <label className="mute file-btn" title="Testar com seu áudio" aria-label="Testar com seu áudio">
+            📁
+            <input type="file" accept="audio/*" onChange={(e) => setFile(e.target.files[0] || null)} />
+          </label>
           <button
             className="mute"
             title={paused ? 'Reproduzir' : 'Pausar'}
             aria-label={paused ? 'Reproduzir' : 'Pausar'}
-            onClick={() => { const next = !paused; setPausedState(next); setPaused(next); }}
+            onClick={() => {
+              if (audioBlocked || !isStarted()) { setPausedState(false); return; }
+              const next = !paused; setPausedState(next); setPaused(next);
+            }}
           >
             {paused ? '▶' : '⏸'}
           </button>
@@ -211,24 +212,11 @@ export default function App() {
         </div>
       </header>
 
-      <section className={`splash ${started ? 'hide' : ''}`}>
-        <h1 className="title"><span>MARACATU</span></h1>
-        {(!ready || loading) ? (
-          <div className="loader" role="status" aria-live="polite">
-            <div className="spinner" />
-            <span>Carregando recursos…</span>
-          </div>
-        ) : (
-          <button className="start" onClick={begin}>
-            Iniciar Experiência Sonora
-          </button>
-        )}
-        <label className="file">
-          ou teste com seu áudio:
-          <input type="file" accept="audio/*" onChange={(e) => setFile(e.target.files[0] || null)} />
-        </label>
-        <p className="tip">🎧 use fones para melhor experiência</p>
-      </section>
+      {audioBlocked && (
+        <button className="audio-pill" type="button">
+          🔊 Clique em qualquer lugar para ativar o som
+        </button>
+      )}
     </>
   );
 }

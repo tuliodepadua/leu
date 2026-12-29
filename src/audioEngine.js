@@ -22,18 +22,44 @@ const OUT = 0.5; // rampa de saída (s)
 let nodes = null;
 let source = null; // { stop(), dispose() }
 let preloadedBuffer = null; // Tone.ToneAudioBuffer pré-carregado
+let lastObjectUrl = null;
+let currentFile = null;
+let startTask = null;
+let needsUnlock = false;
+const unlockListeners = new Set();
+
+function setNeedsUnlock(val) {
+  if (needsUnlock === val) return;
+  needsUnlock = val;
+  unlockListeners.forEach((fn) => fn(val));
+}
+
+/** Inscreve callback para saber se o navegador bloqueou autoplay e aguarda gesto do usuário. */
+export function onUnlockStateChange(fn) {
+  unlockListeners.add(fn);
+  fn(needsUnlock);
+  return () => unlockListeners.delete(fn);
+}
+
 /** true se o áudio já foi iniciado. */
 export function isStarted() { return !!source; }
 
-/** Para o áudio ao trocar de tela, para que cada tela tenha seu próprio load + início. */
+/** Para o áudio atual. */
 export function stop() {
   if (source) { source.stop(); source.dispose(); source = null; }
+}
+
+function getFileUrl(file) {
+  if (!file) return DEFAULT_URL;
+  if (lastObjectUrl) URL.revokeObjectURL(lastObjectUrl);
+  lastObjectUrl = URL.createObjectURL(file);
+  return lastObjectUrl;
 }
 
 /** Pré-carrega o áudio padrão (ou arquivo) e inicializa a cadeia DSP (incl. IR do Reverb) durante o load. */
 export async function preload(file) {
   if (!nodes) nodes = buildChain();
-  const url = file ? URL.createObjectURL(file) : DEFAULT_URL;
+  const url = getFileUrl(file);
   try {
     if (!file) {
       const head = await fetch(url, { method: 'HEAD' });
@@ -72,7 +98,7 @@ async function loadSource(file) {
     if (preloadedBuffer && preloadedBuffer.key === key) {
       player = new Tone.Player({ url: preloadedBuffer.buf, loop: true });
     } else {
-      const url = file ? URL.createObjectURL(file) : DEFAULT_URL;
+      const url = getFileUrl(file);
       if (!file) {
         const head = await fetch(url, { method: 'HEAD' });
         const type = head.headers.get('content-type') || '';
@@ -154,18 +180,40 @@ export function setMuted(m) { if (nodes) nodes.master.gain.rampTo(m ? 0 : 0.9, 0
 export function setPaused(p) { if (source) p ? source.pause() : source.resume(); }
 
 /**
+ * Gera um WAV PCM silencioso válido (1s, 8kHz, 8-bit mono) para o unlock do iOS.
+ * Evita WAV de 0 bytes em loop, que trava o pipeline de mídia no Chrome/Chromium.
+ */
+function makeSilentWavUrl() {
+  const sampleRate = 8000;
+  const numSamples = sampleRate; // 1 segundo de silêncio
+  const buf = new ArrayBuffer(44 + numSamples);
+  const v = new DataView(buf);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + numSamples, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate, true);
+  v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+  str(36, 'data'); v.setUint32(40, numSamples, true);
+  new Uint8Array(buf, 44).fill(0x80); // 128 = silêncio em PCM 8-bit unsigned
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+
+/**
  * iOS: o Web Audio é tratado como "som ambiente" e fica mudo com o botão lateral
  * em silencioso. Pedimos a categoria "playback" (iOS 17+) e, como fallback,
- * tocamos um <audio> silencioso, o que muda a categoria da sessão de áudio.
+ * tocamos um <audio> silencioso válido (apenas no iOS, uma única vez).
  * Precisa ser chamado dentro do gesto do usuário (clique).
  */
+let iosUnlocked = false;
 function unlockIOSAudio() {
+  if (!IS_IOS || iosUnlocked) return;
+  iosUnlocked = true;
   try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* ignore */ }
   try {
     const a = document.createElement('audio');
     a.setAttribute('playsinline', '');
     a.loop = true;
-    a.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+    a.src = makeSilentWavUrl();
     a.play().catch(() => {});
   } catch { /* ignore */ }
 }
@@ -186,15 +234,96 @@ function routeViaAudioElement() {
   el.play().catch((e) => console.warn('audio element:', e));
 }
 
+let cleanupGesture = null;
+function unbindUnlockGesture() {
+  if (cleanupGesture) { cleanupGesture(); cleanupGesture = null; }
+}
+
+function bindUnlockGesture() {
+  if (cleanupGesture) return;
+  const events = ['pointerdown', 'touchstart', 'keydown', 'click'];
+  const onGesture = async () => {
+    unlockIOSAudio();
+    if (!nodes) nodes = buildChain();
+    if (IS_IOS && !routed) { routed = true; routeViaAudioElement(); }
+    try { await Tone.start(); } catch { /* ignore */ }
+    if (Tone.getContext().state === 'running') {
+      unbindUnlockGesture();
+      setNeedsUnlock(false);
+      if (!source && !startTask) {
+        startTask = (async () => {
+          source = await loadSource(currentFile);
+          source.setRate(rate);
+        })().finally(() => { startTask = null; });
+      }
+    }
+  };
+  events.forEach((ev) => addEventListener(ev, onGesture, { capture: true, passive: true }));
+  cleanupGesture = () => events.forEach((ev) => removeEventListener(ev, onGesture, true));
+}
+
 export async function start(file) {
+  currentFile = file ?? null;
   unlockIOSAudio();
   if (!nodes) nodes = buildChain(); // criar antes do await mantém o gesto do usuário válido
   if (IS_IOS && !routed) { routed = true; routeViaAudioElement(); }
   await Tone.start(); // libera o AudioContext (autoplay policy)
+  unbindUnlockGesture();
+  setNeedsUnlock(false);
   if (source) { source.stop(); source.dispose(); source = null; }
-  source = await loadSource(file);
+  source = await loadSource(currentFile);
   source.setRate(rate);
   return source.label;
+}
+
+/**
+ * Inicia o áudio automaticamente sem tela de entrada.
+ * Se o navegador bloquear autoplay (Chrome/Safari), mantém tudo pré-carregado
+ * e dispara imediatamente no primeiro toque/clique/tecla do usuário.
+ */
+export async function autoStart(file) {
+  const nextFile = file ?? null;
+  const fileChanged = nextFile !== currentFile;
+  currentFile = nextFile;
+
+  // Se já está tocando o mesmo arquivo, mantém contínuo entre telas
+  if (source && !fileChanged && Tone.getContext().state === 'running') {
+    unbindUnlockGesture();
+    setNeedsUnlock(false);
+    return;
+  }
+
+  if (fileChanged && source) {
+    source.stop();
+    source.dispose();
+    source = null;
+  }
+
+  if (!nodes) nodes = buildChain();
+  bindUnlockGesture();
+
+  if (startTask) return startTask;
+  startTask = (async () => {
+    await preload(currentFile);
+    // Tenta liberar o AudioContext sem travar caso o navegador bloqueie autoplay
+    await Promise.race([
+      Tone.start().catch(() => {}),
+      new Promise((r) => setTimeout(r, 150)),
+    ]);
+    if (Tone.getContext().state === 'running') {
+      unbindUnlockGesture();
+      setNeedsUnlock(false);
+      if (!source) {
+        source = await loadSource(currentFile);
+        source.setRate(rate);
+      }
+    } else {
+      setNeedsUnlock(true);
+      bindUnlockGesture();
+    }
+  })().finally(() => { startTask = null; });
+
+  return startTask;
 }
 
 /** Camadas disparadas pelos links. Fase 2: trocar por volume de stems. */
