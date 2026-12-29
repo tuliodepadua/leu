@@ -1,3 +1,4 @@
-.pstage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+.pstage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
 .pstage svg { width: min(98vw, 175vh); height: auto; overflow: visible; }
+.pstage canvas { width: calc(min(98vw, 175vh) * 352 / 1024); height: calc(min(98vw, 175vh) * 575 / 1024); display: block; }
 .pback { position: fixed; bottom: 1rem; left: 1rem; z-index: 5; color: #fff; opacity: .5; font-size: .75rem; text-decoration: none; }
